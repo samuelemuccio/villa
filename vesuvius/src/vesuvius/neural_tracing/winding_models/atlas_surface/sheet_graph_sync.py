@@ -96,6 +96,40 @@ def q_principal_evec(q5: np.ndarray) -> np.ndarray:
     return evecs[..., :, 2]
 
 
+def _principal_axis(q5: np.ndarray) -> np.ndarray:
+    """`q_principal_evec` up to sign, components first, in closed form. Uncertain cells still go through eigh."""
+    third = np.float32(1.0 / 3.0)
+    q = q5.reshape(5, -1)
+    out = np.empty((3, q.shape[1]), dtype=np.float32)
+    for s in range(0, q.shape[1], 8192):  # blocks that fit in cache
+        block = q[:, s : s + 8192]
+        # Same float32 diagonal as q_principal_evec, then solve in double.
+        m = np.empty((6, block.shape[1]))
+        m[0], m[1], m[2] = block[0] + third, block[1] + third, third - (block[0] + block[1])
+        m[3:] = block[2:]
+        a, b, c, d, e, f = m
+        m[:3] -= (a + b + c) / 3
+        dd, ee, ff, de, df, ef = d * d, e * e, f * f, d * e, d * f, e * f
+        p = np.sqrt((a * a + b * b + c * c + 2 * (dd + ee + ff)) / 6)
+        p1 = np.maximum(p, 1e-7)
+        r = (a * b * c + 2 * de * f - a * ff - b * ee - c * dd) / (2 * p1 * p1 * p1)
+        m[:3] -= 2 * p * np.cos(np.arccos(np.clip(r, -1, 1)) / 3)  # largest eigenvalue
+        # The adjugate is now rank one: take its column with the largest diagonal.
+        xx, yy, zz = b * c - ff, a * c - ee, a * b - dd
+        xy, xz, yz = ef - c * d, df - b * e, de - a * f
+        v = np.stack((xx, xy, xz))
+        np.copyto(v, (xy, yy, yz), where=yy > xx)
+        np.copyto(v, (xz, yz, zz), where=zz > np.maximum(xx, yy))
+        norm = np.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
+        redo = (p < 1e-7) | (r < -0.999) | ~(norm > 0)  # (nearly) repeated largest eigenvalue
+        v /= np.where(redo, 1.0, norm)
+        redo |= ((v - 1e-12).astype(np.float32) != (v + 1e-12).astype(np.float32)).any(axis=0)  # float32 rounding tie
+        out[:, s : s + 8192] = v
+        if redo.any():
+            out[:, s : s + 8192][:, redo] = q_principal_evec(block[:, redo]).T
+    return out.reshape(3, *q5.shape[1:])
+
+
 def compute_tile_q_align(
     u_raw: np.ndarray,
     q5_tile: np.ndarray | None,
@@ -105,13 +139,23 @@ def compute_tile_q_align(
         return np.ones(u_raw.shape, dtype=np.float32)
     vd, vh, vw = u_raw.shape
     q_sub = q5_tile[:, ::2, ::2, ::2].astype(np.float32) / 127.0
-    nq2 = q_principal_evec(q_sub)
-    nq = np.repeat(np.repeat(np.repeat(nq2, 2, axis=0), 2, axis=1), 2, axis=2)[:vd, :vh, :vw]
-    gz, gy, gx = np.gradient(u_raw)
-    gmag = np.sqrt(gz * gz + gy * gy + gx * gx)
-    inv = 1.0 / np.maximum(gmag, 1e-6)
-    dot = np.abs(gz * inv * nq[..., 0] + gy * inv * nq[..., 1] + gx * inv * nq[..., 2])
-    return np.clip(dot, 0.0, 1.0).astype(np.float32)
+    nq2 = _principal_axis(q_sub)
+    out = np.empty(u_raw.shape, dtype=np.float32)
+    for z0 in range(0, vd, 8):  # slabs stay in cache; one extra plane per side keeps the gradient exact
+        z1, lo = min(z0 + 8, vd), max(z0 - 1, 0)
+        grad = [g[z0 - lo : z1 - lo] for g in np.gradient(u_raw[lo : z1 + 1])]
+        inv = 1.0 / np.maximum(np.sqrt(grad[0] * grad[0] + grad[1] * grad[1] + grad[2] * grad[2]), 1e-6)
+        for g, n in zip(grad, nq2[:, z0 // 2 : (z1 + 1) // 2]):
+            g *= inv
+            for k in range(8):  # each normal covers a 2x2x2 cell
+                dz, dy, dx = k >> 2, k >> 1 & 1, k & 1
+                part = g[dz::2, dy::2, dx::2]
+                part *= n[: part.shape[0], : part.shape[1], : part.shape[2]]
+        dot = grad[0]
+        dot += grad[1]
+        dot += grad[2]
+        np.minimum(np.abs(dot, out=dot), 1.0, out=out[z0:z1])
+    return out
 
 
 def tile_ridge_frac(

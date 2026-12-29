@@ -54,6 +54,23 @@ def test_component_order(shape):
         assert n == count
 
 
+@pytest.mark.parametrize("shape", [(5, 7, 9), (17, 16, 18)])
+def test_alignment_matches_dense_eigh(shape):
+    from vesuvius.neural_tracing.winding_models.atlas_surface.sheet_graph_sync import compute_tile_q_align, q_principal_evec
+
+    rng = np.random.default_rng(257)
+    u = rng.normal(size=shape).astype(np.float32)
+    q = rng.integers(-128, 128, size=(5, *shape), dtype=np.int8)
+    q[:, 0, 0, 0] = 0
+    q[:, 2, 2, 2] = (42, 42, 0, 0, 0)
+    n = q_principal_evec(q[:, ::2, ::2, ::2].astype(np.float32) / 127.0)
+    n = n.repeat(2, axis=0).repeat(2, axis=1).repeat(2, axis=2)[: shape[0], : shape[1], : shape[2]]
+    gz, gy, gx = np.gradient(u)
+    inv = 1.0 / np.maximum(np.sqrt(gz * gz + gy * gy + gx * gx), 1e-6)
+    expected = np.clip(np.abs(gz * inv * n[..., 0] + gy * inv * n[..., 1] + gx * inv * n[..., 2]), 0.0, 1.0)
+    np.testing.assert_array_equal(compute_tile_q_align(u, q), expected, strict=True)
+
+
 def test_translated_tie_uses_lower_x_even_across_gaps():
     u = np.zeros((8, 7, 12), np.float32)
     fg = np.zeros_like(u, dtype=bool)
